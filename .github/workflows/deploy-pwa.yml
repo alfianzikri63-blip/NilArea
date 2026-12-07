@@ -1,0 +1,43 @@
+name: NIL Area - Deploy PWA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'NIL[0-9]*.zip'
+      - 'pwa-tools/**'
+      - '.github/workflows/deploy-pwa.yml'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: nil-area-pages
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Download pinned Supabase browser SDK
+        run: |
+          curl --fail --location --retry 3 --max-time 90 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.117.1' -o /tmp/nil-supabase.js
+          test -s /tmp/nil-supabase.js
+          node --check /tmp/nil-supabase.js
+      - name: Build PWA from latest NIL source ZIP
+        run: python3 pwa-tools/build_pwa.py --out _site --sdk /tmp/nil-supabase.js
+      - name: Configure NIL cloud
+        env:
+          NIL_SUPABASE_URL: ${{ vars.NIL_SUPABASE_URL }}
+          NIL_SUPABASE_PUBLISHABLE_KEY: ${{ vars.NIL_SUPABASE_PUBLISHABLE_KEY }}
+        run: python3 pwa-tools/configure_nil.py --source _site --refresh-cache
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - name: Deploy to GitHub Pages
+        uses: actions/deploy-pages@v4
+        id: deployment

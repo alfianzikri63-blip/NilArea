@@ -1,0 +1,189 @@
+name: NIL Area - Signed Release APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'NIL*.zip'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nil-area-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select and extract source ZIP
+        id: source
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, zipfile, shutil
+          from pathlib import Path, PurePosixPath
+          root = Path.cwd()
+          def candidate(p):
+              return p.is_file() and re.fullmatch(r'NIL[0-9]+\.zip', p.name)
+          files = [p for p in root.iterdir() if candidate(p)]
+          if not files:
+              raise SystemExit('Upload NIL103.zip or another NIL<number>.zip to repository root.')
+          def version_code(p):
+              with zipfile.ZipFile(p) as z:
+                  matches = [n for n in z.namelist() if n == 'app/build.gradle' or n.endswith('/app/build.gradle')]
+                  if len(matches) != 1:
+                      raise SystemExit('Invalid project structure: ' + p.name)
+                  data = z.read(matches[0]).decode('utf-8')
+                  return int(re.search(r'\bversionCode\s+(\d+)', data).group(1))
+          chosen = max(files, key=lambda p: (version_code(p), p.name))
+          target = root / '_nil_extract'
+          target.mkdir()
+          with zipfile.ZipFile(chosen) as z:
+              for item in z.infolist():
+                  path = PurePosixPath(item.filename)
+                  if path.is_absolute() or '..' in path.parts or '\\' in item.filename or (item.external_attr >> 16) & 0o170000 == 0o120000:
+                      raise SystemExit('Unsafe ZIP entry: ' + item.filename)
+              z.extractall(target)
+          projects = [p.parent for p in target.rglob('settings.gradle') if (p.parent / 'app/build.gradle').is_file() and (p.parent / 'build.gradle').is_file()]
+          if len(projects) != 1:
+              raise SystemExit('Expected exactly one Android Gradle project.')
+          shutil.move(str(projects[0]), str(root / 'source'))
+          print('Selected ' + chosen.name)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('zip=' + chosen.name + '\n')
+          PY
+      - name: Configure NIL Area identity
+        env:
+          NIL_SUPABASE_URL: ${{ vars.NIL_SUPABASE_URL }}
+          NIL_SUPABASE_PUBLISHABLE_KEY: ${{ vars.NIL_SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          python3 pwa-tools/configure_nil.py --source source/app/src/main/assets/web --java source/app/src/main/java/com/nilarea/monitor/MainActivity.java
+      - name: Read app version
+        id: version
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          s = Path('source/app/build.gradle').read_text()
+          version = re.search(r"\bversionName\s+['\"]([0-9]+(?:\.[0-9]+)+)['\"]", s).group(1)
+          code = re.search(r'\bversionCode\s+(\d+)', s).group(1)
+          if not re.search(r"\bapplicationId\s+['\"]com\.nilarea\.monitor['\"]", s):
+              raise SystemExit('Unexpected package ID')
+          tag = 'v' + version
+          ref = os.environ['GITHUB_REF']
+          if ref != 'refs/heads/main' and ref != 'refs/tags/' + tag:
+              raise SystemExit('Run from main or push the exact version tag: ' + tag)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'version={version}\ncode={code}\ntag={tag}\n')
+          PY
+      - name: Prevent overwriting an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo 'Release already exists. Increase versionName and versionCode for the next release.'
+            exit 1
+          fi
+      - name: Configure Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Android SDK and required packages
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          accept-android-sdk-licenses: 'true'
+      - name: Verify Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --version
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$SDK"
+          test -f "$SDK/platforms/android-35/android.jar"
+          test -x "$SDK/build-tools/35.0.0/apksigner"
+          test -x "$SDK/build-tools/35.0.0/zipalign"
+          printf 'Android SDK ready: %s\n' "$SDK"
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build unsigned release APK
+        working-directory: source
+        run: gradle --no-daemon :app:assembleRelease
+      - name: Sign and verify APK
+        shell: bash
+        env:
+          NIL_KEYSTORE_BASE64: ${{ secrets.NIL_KEYSTORE_BASE64 }}
+          NIL_KEYSTORE_PASSWORD: ${{ secrets.NIL_KEYSTORE_PASSWORD }}
+          NIL_KEY_ALIAS: ${{ secrets.NIL_KEY_ALIAS }}
+          NIL_KEY_PASSWORD: ${{ secrets.NIL_KEY_PASSWORD }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for var in NIL_KEYSTORE_BASE64 NIL_KEYSTORE_PASSWORD NIL_KEY_ALIAS NIL_KEY_PASSWORD; do
+            if [[ -z "${!var}" ]]; then echo "Missing repository secret: $var"; exit 1; fi
+          done
+          umask 077
+          KEYSTORE="$RUNNER_TEMP/nil-signing.keystore"
+          trap 'rm -f "$KEYSTORE" "$RUNNER_TEMP/nil-aligned.apk"' EXIT
+          printf '%s' "$NIL_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/35.0.0"
+          mkdir -p dist
+          "$SDK/zipalign" -f -p 4 source/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/nil-aligned.apk"
+          "$SDK/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$NIL_KEY_ALIAS" --ks-pass env:NIL_KEYSTORE_PASSWORD --key-pass env:NIL_KEY_PASSWORD --out "dist/NIL-Area-v${VERSION}-release.apk" "$RUNNER_TEMP/nil-aligned.apk"
+          "$SDK/apksigner" verify --verbose --print-certs "dist/NIL-Area-v${VERSION}-release.apk"
+          "$SDK/zipalign" -c -p 4 "dist/NIL-Area-v${VERSION}-release.apk"
+          rm -f dist/*.idsig
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+      - name: Generate public update manifest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          python3 - <<'PYMANIFEST'
+          import os, json, hashlib
+          from pathlib import Path
+          version = os.environ['VERSION']
+          tag = os.environ['TAG']
+          apk = Path('dist') / f'NIL-Area-v{version}-release.apk'
+          changes = Path('source/CHANGELOG_UPDATE.txt')
+          lines = [s.strip() for s in changes.read_text(encoding='utf-8').splitlines() if s.strip()] if changes.is_file() else ['Pembaruan aplikasi NIL Area.']
+          data = {
+              'packageId': 'com.nilarea.monitor',
+              'latestVersionName': version,
+              'latestVersionCode': int(os.environ['VERSION_CODE']),
+              'apkUrl': f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/{apk.name}",
+              'sha256': hashlib.sha256(apk.read_bytes()).hexdigest(),
+              'changelog': lines[:12],
+              'forceUpdate': False,
+          }
+          Path('dist/nil-update.json').write_text(json.dumps(data, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
+          PYMANIFEST
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NIL-Area-v${{ steps.version.outputs.version }}-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          SOURCE_ZIP: ${{ steps.source.outputs.zip }}
+        run: |
+          gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt dist/nil-update.json --latest --target "$GITHUB_SHA" --title "NIL Area $VERSION" --notes "Signed Android release APK. Version code: $VERSION_CODE. Package: com.nilarea.monitor. Source: $SOURCE_ZIP."
